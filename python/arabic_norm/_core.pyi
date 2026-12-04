@@ -36,4 +36,16 @@ def tokenize_batch_joined(
     normalize_ya: bool = True,
     ta_marbuta: bool = False,
 ) -> list[str]: ...
+def skeleton(
+    text: str,
+    *,
+    strip_tashkeel: bool = True,
+    keep_final_forms: bool = False,
+) -> str: ...
+def skeleton_batch(
+    texts: list[str],
+    *,
+    strip_tashkeel: bool = True,
+    keep_final_forms: bool = False,
+) -> list[str]: ...
 def num_threads() -> int: ...

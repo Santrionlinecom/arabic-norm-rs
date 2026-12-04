@@ -107,6 +107,89 @@ def tokenize_batch_joined(texts: list[str], **kwargs: bool) -> list[str]:
     return [" ".join(tokenize(t, **kwargs)) for t in texts]
 
 
+# --- Rasm skeleton ----------------------------------------------------------
+
+DOTLESS_BEH = "\u066e"  # ٮ
+DOTLESS_FEH = "\u06a1"  # ڡ
+DOTLESS_QAF = "\u066f"  # ٯ
+DOTLESS_NOON = "\u06ba"  # ں
+DOTLESS_YA = ALIF_MAQSURA  # ى
+
+# Skeleton of each letter in initial/medial position (or anywhere when position
+# is ignored). Classes: one representative per shared dotless shape.
+SKELETON_BASE: dict[str, str] = {
+    **dict.fromkeys("بتثنيىئ" + DOTLESS_NOON, DOTLESS_BEH),
+    **dict.fromkeys("جخ", "ح"),
+    "ذ": "د",
+    "ز": "ر",
+    "ش": "س",
+    "ض": "ص",
+    "ظ": "ط",
+    "غ": "ع",
+    **dict.fromkeys("فق" + DOTLESS_QAF, DOTLESS_FEH),
+    "ة": "ه",
+    **dict.fromkeys(ALIF_VARIANTS, ALIF),
+    "ؤ": "و",
+}
+# Letters whose word-final shape differs from the medial skeleton.
+SKELETON_FINAL: dict[str, str] = {
+    "ن": DOTLESS_NOON,
+    DOTLESS_NOON: DOTLESS_NOON,
+    **dict.fromkeys("يىئ", DOTLESS_YA),
+    "ق": DOTLESS_QAF,
+    DOTLESS_QAF: DOTLESS_QAF,
+}
+# A following character in this set makes the letter before it connected
+# (non-final): Arabic letters except the non-joining hamzas ء and ٴ, plus tatweel.
+JOINING_RANGES = [
+    (0x0620, 0x0620),
+    (0x0622, 0x064A),  # includes tatweel U+0640
+    (0x066E, 0x066F),
+    (0x0671, 0x0673),
+    (0x0675, 0x06D3),
+    (0x06D5, 0x06D5),
+]
+JOINING = frozenset(chr(c) for lo, hi in JOINING_RANGES for c in range(lo, hi + 1))
+
+
+@lru_cache(maxsize=4)
+def _skeleton_table(strip_tashkeel: bool) -> dict[int, str | None]:
+    table: dict[int, str | None] = {ord(k): v for k, v in SKELETON_BASE.items()}
+    table[ord(TATWEEL)] = None
+    if strip_tashkeel:
+        table.update({ord(c): None for c in TASHKEEL})
+    return table
+
+
+def _next_joins(text: str, i: int) -> bool:
+    for ch in text[i + 1 :]:
+        if ch not in TASHKEEL:
+            return ch in JOINING
+    return False
+
+
+def skeleton(text: str, *, strip_tashkeel: bool = True, keep_final_forms: bool = False) -> str:
+    """Rasm skeleton: replace every dotted letter by its dotless class shape.
+
+    Tatweel is always removed. With ``keep_final_forms=True`` a word-final
+    ن / ي ى ئ / ق keeps its distinct final shape (ں / ى / ٯ).
+    """
+    table = _skeleton_table(strip_tashkeel)
+    if not keep_final_forms:
+        return text.translate(table)
+    out = []
+    for i, ch in enumerate(text):
+        if ch in SKELETON_FINAL and not _next_joins(text, i):
+            out.append(SKELETON_FINAL[ch])
+        else:
+            out.append(ch.translate(table))
+    return "".join(out)
+
+
+def skeleton_batch(texts: list[str], **kwargs: bool) -> list[str]:
+    return [skeleton(t, **kwargs) for t in texts]
+
+
 def normalize_loop(text: str) -> str:
     """Naive per-character loop with default options (benchmark baseline only)."""
     out = []

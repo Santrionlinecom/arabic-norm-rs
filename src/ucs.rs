@@ -8,7 +8,10 @@
 //! Not available under the stable ABI (`abi3`), which is why the crate builds
 //! one wheel per CPython minor version.
 
-use crate::{Edit, Options, edit, is_py_space};
+use crate::{
+    Edit, Options, SkeletonOptions, edit, is_joining_letter, is_py_space, is_tashkeel,
+    skeleton_edit,
+};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
@@ -16,7 +19,7 @@ use rayon::prelude::*;
 use std::os::raw::c_void;
 
 /// A code unit of a PEP 393 string.
-trait Unit: Copy + Send + Sync {
+pub trait Unit: Copy + Send + Sync {
     fn code(self) -> u32;
     fn from_code(c: u32) -> Self;
 }
@@ -107,21 +110,77 @@ fn view(s: &Bound<'_, PyString>) -> View {
     }
 }
 
-fn run(v: View, o: &Options) -> Out {
+/// A per-string transformation that may leave the input unchanged.
+pub trait Transform: Copy + Send + Sync {
+    /// `None` means "no change".
+    fn apply<T: Unit>(&self, src: &[T]) -> Option<Vec<T>>;
+}
+
+impl Transform for Options {
+    fn apply<T: Unit>(&self, src: &[T]) -> Option<Vec<T>> {
+        normalize_units(src, self)
+    }
+}
+
+impl Transform for SkeletonOptions {
+    fn apply<T: Unit>(&self, src: &[T]) -> Option<Vec<T>> {
+        skeleton_units(src, self)
+    }
+}
+
+/// Is the code unit after index `i` (skipping tashkeel) a joining letter?
+fn next_joins<T: Unit>(src: &[T], i: usize) -> bool {
+    for &u in &src[i + 1..] {
+        match char::from_u32(u.code()) {
+            Some(c) if is_tashkeel(c) => continue,
+            Some(c) => return is_joining_letter(c),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Same contract as [`normalize_units`]. Every skeleton replacement is an
+/// Arabic BMP letter, and 1-byte (Latin-1) strings contain nothing to edit.
+fn skeleton_units<T: Unit>(src: &[T], o: &SkeletonOptions) -> Option<Vec<T>> {
+    let mut out: Option<Vec<T>> = None;
+    let mut run = 0;
+    for (i, &u) in src.iter().enumerate() {
+        let Some(c) = char::from_u32(u.code()) else {
+            continue;
+        };
+        let e = skeleton_edit(c, o, || next_joins(src, i));
+        if matches!(e, Edit::Keep) {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| Vec::with_capacity(src.len()));
+        buf.extend_from_slice(&src[run..i]);
+        if let Edit::Replace(r) = e {
+            buf.push(T::from_code(r as u32));
+        }
+        run = i + 1;
+    }
+    if let Some(buf) = out.as_mut() {
+        buf.extend_from_slice(&src[run..]);
+    }
+    out
+}
+
+fn run<F: Transform>(v: View, f: &F) -> Out {
     // SAFETY: `data` points to `len` code units of width `kind`.
     unsafe {
         match v.kind {
             ffi::PyUnicode_1BYTE_KIND => {
                 let s = std::slice::from_raw_parts(v.data as *const u8, v.len);
-                normalize_units(s, o).map_or(Out::Same, Out::K1)
+                f.apply(s).map_or(Out::Same, Out::K1)
             }
             ffi::PyUnicode_2BYTE_KIND => {
                 let s = std::slice::from_raw_parts(v.data as *const u16, v.len);
-                normalize_units(s, o).map_or(Out::Same, Out::K2)
+                f.apply(s).map_or(Out::Same, Out::K2)
             }
             _ => {
                 let s = std::slice::from_raw_parts(v.data as *const u32, v.len);
-                normalize_units(s, o).map_or(Out::Same, Out::K4)
+                f.apply(s).map_or(Out::Same, Out::K4)
             }
         }
     }
@@ -158,24 +217,24 @@ fn to_py<'py>(
     }
 }
 
-pub fn normalize_one<'py>(
+pub fn transform_one<'py, F: Transform>(
     py: Python<'py>,
     text: &Bound<'py, PyString>,
-    o: &Options,
+    f: &F,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = run(view(text), o);
+    let out = run(view(text), f);
     to_py(py, text, out)
 }
 
-pub fn normalize_many<'py>(
+pub fn transform_many<'py, F: Transform>(
     py: Python<'py>,
     texts: &[Bound<'py, PyString>],
-    o: &Options,
+    f: &F,
 ) -> PyResult<Bound<'py, PyList>> {
     let views: Vec<View> = texts.iter().map(view).collect();
-    let o = *o;
+    let f = *f;
     // `texts` keeps every object alive while the GIL is released.
-    let outs: Vec<Out> = py.detach(|| views.par_iter().map(|&v| run(v, &o)).collect());
+    let outs: Vec<Out> = py.detach(|| views.par_iter().map(|&v| run(v, &f)).collect());
     let items = texts
         .iter()
         .zip(outs)

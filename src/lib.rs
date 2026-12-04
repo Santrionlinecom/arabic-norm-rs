@@ -143,6 +143,132 @@ pub fn tokens_joined(text: &str, o: &Options) -> String {
     out
 }
 
+/// Options for [`skeleton_str`]. Mirrors the keyword arguments of the Python API.
+#[derive(Clone, Copy, Debug)]
+pub struct SkeletonOptions {
+    pub strip_tashkeel: bool,
+    pub keep_final_forms: bool,
+}
+
+impl Default for SkeletonOptions {
+    fn default() -> Self {
+        Self {
+            strip_tashkeel: true,
+            keep_final_forms: false,
+        }
+    }
+}
+
+/// ٮ ARABIC LETTER DOTLESS BEH: skeleton of ب ت ث ن ي (and of ى ئ in the
+/// position-free mode), i.e. the "tooth" shape.
+pub const DOTLESS_BEH: char = '\u{066E}';
+/// ڡ ARABIC LETTER DOTLESS FEH: skeleton of ف and of non-final ق.
+pub const DOTLESS_FEH: char = '\u{06A1}';
+/// ٯ ARABIC LETTER DOTLESS QAF: skeleton of word-final ق (`keep_final_forms`).
+pub const DOTLESS_QAF: char = '\u{066F}';
+/// ں ARABIC LETTER NOON GHUNNA (dotless noon): skeleton of word-final ن
+/// (`keep_final_forms`).
+pub const DOTLESS_NOON: char = '\u{06BA}';
+/// ى ALIF MAQSURA: skeleton of word-final ي ى ئ (`keep_final_forms`).
+pub const DOTLESS_YA: char = '\u{0649}';
+
+/// Characters that make the preceding letter take a connected (non-final)
+/// shape: Arabic letters except the non-joining hamzas (ء U+0621, ٴ U+0674),
+/// plus tatweel.
+#[inline]
+pub fn is_joining_letter(c: char) -> bool {
+    matches!(c,
+        '\u{0620}'
+        | '\u{0622}'..='\u{064A}'
+        | '\u{066E}'..='\u{066F}'
+        | '\u{0671}'..='\u{0673}'
+        | '\u{0675}'..='\u{06D3}'
+        | '\u{06D5}')
+}
+
+/// Skeleton of a letter in initial / medial position, or of any letter when
+/// position is ignored. Letters without dots map to themselves.
+#[inline]
+pub fn skeleton_base(c: char) -> char {
+    match c {
+        'ب' | 'ت' | 'ث' | 'ن' | 'ي' | 'ى' | 'ئ' | DOTLESS_NOON => DOTLESS_BEH,
+        'ج' | 'خ' => 'ح',
+        'ذ' => 'د',
+        'ز' => 'ر',
+        'ش' => 'س',
+        'ض' => 'ص',
+        'ظ' => 'ط',
+        'غ' => 'ع',
+        'ف' | 'ق' | DOTLESS_QAF => DOTLESS_FEH,
+        'ة' => 'ه',
+        'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+        'ؤ' => 'و',
+        _ => c,
+    }
+}
+
+/// Letters whose word-final shape differs from their medial skeleton.
+#[inline]
+fn skeleton_final(c: char) -> Option<char> {
+    match c {
+        'ن' | DOTLESS_NOON => Some(DOTLESS_NOON),
+        'ي' | 'ى' | 'ئ' => Some(DOTLESS_YA),
+        'ق' | DOTLESS_QAF => Some(DOTLESS_QAF),
+        _ => None,
+    }
+}
+
+/// What happens to one character in [`skeleton_str`]. `next_joins` is only
+/// called (lazily) when the answer depends on the following character.
+#[inline(always)]
+pub(crate) fn skeleton_edit(
+    c: char,
+    o: &SkeletonOptions,
+    next_joins: impl FnOnce() -> bool,
+) -> Edit {
+    if c.is_ascii() {
+        return Edit::Keep;
+    }
+    if c == '\u{0640}' {
+        return Edit::Drop; // tatweel is never part of the skeleton
+    }
+    if is_tashkeel(c) {
+        return if o.strip_tashkeel {
+            Edit::Drop
+        } else {
+            Edit::Keep
+        };
+    }
+    let r = match skeleton_final(c) {
+        Some(f) if o.keep_final_forms && !next_joins() => f,
+        _ => skeleton_base(c),
+    };
+    if r == c { Edit::Keep } else { Edit::Replace(r) }
+}
+
+/// Is the character after index `i` (skipping tashkeel) a joining letter?
+fn next_joins_chars(chars: &[char], i: usize) -> bool {
+    chars[i + 1..]
+        .iter()
+        .find(|&&c| !is_tashkeel(c))
+        .is_some_and(|&c| is_joining_letter(c))
+}
+
+/// Rasm skeleton: every dotted letter becomes the dotless shape it shares
+/// with other letters, so words that differ only in dots compare equal.
+pub fn skeleton_str(text: &str, o: &SkeletonOptions) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        match skeleton_edit(c, o, || next_joins_chars(&chars, i)) {
+            Edit::Keep => out.push(c),
+            Edit::Drop => {}
+            Edit::Replace(r) => out.push(r),
+        }
+    }
+    out
+}
+
 #[pymodule]
 mod _core {
     use super::*;
@@ -190,7 +316,7 @@ mod _core {
             ta_marbuta,
             remove_punct,
         ]);
-        ucs::normalize_one(py, text, &o)
+        ucs::transform_one(py, text, &o)
     }
 
     /// Normalize a list of strings in parallel (rayon) with the GIL released.
@@ -216,7 +342,7 @@ mod _core {
             ta_marbuta,
             remove_punct,
         ]);
-        ucs::normalize_many(py, &texts, &o)
+        ucs::transform_many(py, &texts, &o)
     }
 
     /// Normalize (punctuation always removed) and split into tokens.
@@ -269,6 +395,38 @@ mod _core {
         ucs::tokenize_many_joined(py, &texts, &o)
     }
 
+    /// Rasm skeleton of a single string (dots removed, see README).
+    #[pyfunction]
+    #[pyo3(signature = (text, *, strip_tashkeel=true, keep_final_forms=false))]
+    fn skeleton<'py>(
+        py: Python<'py>,
+        text: &Bound<'py, PyString>,
+        strip_tashkeel: bool,
+        keep_final_forms: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let o = SkeletonOptions {
+            strip_tashkeel,
+            keep_final_forms,
+        };
+        ucs::transform_one(py, text, &o)
+    }
+
+    /// Rasm skeleton of many strings in parallel (rayon) with the GIL released.
+    #[pyfunction]
+    #[pyo3(signature = (texts, *, strip_tashkeel=true, keep_final_forms=false))]
+    fn skeleton_batch<'py>(
+        py: Python<'py>,
+        texts: Vec<Bound<'py, PyString>>,
+        strip_tashkeel: bool,
+        keep_final_forms: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let o = SkeletonOptions {
+            strip_tashkeel,
+            keep_final_forms,
+        };
+        ucs::transform_many(py, &texts, &o)
+    }
+
     /// Number of rayon worker threads (set `RAYON_NUM_THREADS` to change).
     #[pyfunction]
     fn num_threads() -> usize {
@@ -298,5 +456,33 @@ mod tests {
             tokens_joined("قَالَ: «الْعِلْمُ نُورٌ»، وَ...", &o),
             "قال العلم نور و"
         );
+    }
+
+    #[test]
+    fn skeleton_merges_dot_variants() {
+        let o = SkeletonOptions::default();
+        let k = |s: &str| skeleton_str(s, &o);
+        assert_eq!(k("النيات"), k("النبات"));
+        assert_eq!(k("تلتي"), k("ثلثي"));
+        assert_eq!(k("الصخرا"), k("الصحرا"));
+        assert_ne!(k("العلم"), k("الحلم"));
+        assert_eq!(k("بِسْمِ"), "ٮسم");
+        assert_eq!(k("فوق"), k("فوف"));
+    }
+
+    #[test]
+    fn skeleton_final_forms() {
+        let o = SkeletonOptions {
+            keep_final_forms: true,
+            ..SkeletonOptions::default()
+        };
+        let k = |s: &str| skeleton_str(s, &o);
+        assert_eq!(k("من"), "مں");
+        assert_ne!(k("من"), k("مب"));
+        assert_eq!(k("فوق"), "ڡوٯ");
+        assert_ne!(k("فوق"), k("فوف"));
+        assert_eq!(k("علي"), k("على"));
+        assert_eq!(k("نـ"), "ٮ"); // tatweel keeps the connected shape
+        assert_eq!(k("مِنْ"), "مں"); // harakat do not break finality
     }
 }

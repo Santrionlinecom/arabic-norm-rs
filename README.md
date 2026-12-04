@@ -15,6 +15,8 @@ indexing or embedding:
 - optional: ta marbuta → ha (`ة` → `ه`)
 - optional: replace ASCII and Arabic punctuation (`، ؛ ؟ « » ﴿ ﴾ …`) with spaces
 - `tokenize()`: normalize, drop punctuation, split on whitespace
+- `skeleton()`: rasm skeleton (dotless letter shapes) for dot-tolerant search
+  and OCR candidate lookup
 - batch functions that release the GIL and use all cores (rayon)
 
 On 40 MB of real classical Arabic text (Shamela kitab pages) the batch API
@@ -39,14 +41,14 @@ uv run pytest                           # parity + property tests
 ```python
 import arabic_norm as an
 
-an.normalize("إِمَامٌ")                      # 'امام'
-an.normalize("مُوسَى")                       # 'موسي'
-an.normalize("مدرسة", ta_marbuta=True)       # 'مدرسه'
+an.normalize("إِمَامٌ")  # 'امام'
+an.normalize("مُوسَى")  # 'موسي'
+an.normalize("مدرسة", ta_marbuta=True)  # 'مدرسه'
 an.tokenize("قَالَ: «الْعِلْمُ نُورٌ»، وَ...")  # ['قال', 'العلم', 'نور', 'و']
 
-pages = [...]                                # list[str], e.g. 20k book pages
-clean = an.normalize_batch(pages)            # parallel, GIL released
-tokens = an.tokenize_batch_joined(pages)     # one space-joined token string per page
+pages = [...]  # list[str], e.g. 20k book pages
+clean = an.normalize_batch(pages)  # parallel, GIL released
+tokens = an.tokenize_batch_joined(pages)  # one space-joined token string per page
 ```
 
 All options are keyword-only and default to the common RAG setting:
@@ -66,12 +68,87 @@ top = (
     .with_columns(pl.col("tok").str.split(" "))
     .explode("tok")
     .filter(pl.col("tok") != "")
-    .group_by("category", "tok").len("n")
+    .group_by("category", "tok")
+    .len("n")
     .sort(["category", "n"], descending=[False, True])
-    .group_by("category", maintain_order=True).head(20)
+    .group_by("category", maintain_order=True)
+    .head(20)
     .collect()
 )
 ```
+
+## Rasm skeleton (dot-tolerant matching)
+
+Many Arabic letters differ only in their dots (ب ت ث ن ي, ج ح خ, ف ق, ...).
+OCR engines and scanned kitab often get the dots wrong while the letter shapes
+(the *rasm*) are right. `skeleton()` maps every letter to the dotless shape it
+shares with its dot variants, so `النيات` and `النبات` get the same key.
+
+```python
+import arabic_norm as an
+
+an.skeleton("النيات")  # 'الٮٮاٮ'
+an.skeleton("النبات")  # 'الٮٮاٮ'  (same key)
+an.skeleton("بِسْمِ اللَّهِ")  # 'ٮسم الله'
+an.skeleton("من") == an.skeleton("مب")  # True  (position-free default)
+an.skeleton("من", keep_final_forms=True)  # 'مں'  (final noon has its own shape)
+keys = an.skeleton_batch(pages)  # parallel, GIL released
+```
+
+Classes (default, position-free):
+
+| Input | Output |
+|---|---|
+| ب ت ث ن ي ى ئ | ٮ (U+066E dotless beh) |
+| ج ح خ | ح |
+| د ذ / ر ز / س ش / ص ض / ط ظ / ع غ | د / ر / س / ص / ط / ع |
+| ف ق | ڡ (U+06A1 dotless feh) |
+| ه ة | ه |
+| أ إ آ ٱ ا | ا |
+| ؤ و | و |
+| ك ل م ء and everything else | unchanged |
+
+Tatweel is always removed; harakat are removed unless `strip_tashkeel=False`.
+
+Design decisions:
+
+- **Output uses dotless letters** (ٮ ڡ ں ٯ) where no plain Arabic letter has
+  the shared shape. A skeleton key therefore can never be mistaken for a real
+  word, and it renders as the actual rasm. Classes whose shape already has a
+  dotless member use that letter (ح د ر س ص ط ع ه ا و).
+- **Position-free by default.** Word-final ن ي ق look different from medial
+  ب ف, but the default ignores position: it is a pure per-character mapping
+  (same as `normalize`), gives maximal recall for search, and matches the
+  dot groups used in the OCR-correction prototype. `keep_final_forms=True`
+  keeps the distinct final shapes: final ن → ں, final ي ى ئ → ى,
+  final ق → ٯ, so `من` ≠ `مب` and `فوق` ≠ `فوف`. A letter counts as final
+  when the next character, skipping harakat, is not a joining Arabic letter or
+  tatweel (`نـ` is connected; `مِنْ` is final).
+- **Hamza on a carrier is dropped (أ → ا, ؤ → و, ئ → ٮ/ى), standalone ء is
+  kept**: it is a separate glyph, and removing it would make the final-form
+  mode non-idempotent.
+- Only dot differences are merged. Shape-similar letters (ف/غ, ك/ل, م/ه, ...)
+  are not, and the skeleton does not choose the right dots: it is a key for
+  lookup, not a corrector.
+
+Dot-tolerant search and OCR candidates:
+
+```python
+from collections import defaultdict
+
+import arabic_norm as an
+
+vocab = ["النبات", "النيات", "الصحراء", "العلم", "الحلم"]
+index = defaultdict(list)
+for word, key in zip(vocab, an.skeleton_batch(vocab)):
+    index[key].append(word)
+
+index[an.skeleton("النتات")]  # ['النبات', 'النيات']  OCR dots wrong, both candidates
+index[an.skeleton("العلم")]  # ['العلم']               ع and ح keep different shapes
+```
+
+Rank the candidates with corpus frequency or a language model; the skeleton
+only narrows the search.
 
 ## How it is fast
 
@@ -102,11 +179,15 @@ so wheels are built per CPython minor version.
 `python/arabic_norm/reference.py` is a pure-Python implementation and acts as
 the specification. `tests/test_parity.py` asserts the Rust output is identical:
 
-- 178 pytest cases: example strings across every option, known outputs, batch
+- 178 normalize/tokenize pytest cases: example strings across every option, known outputs, batch
   vs single, lone surrogates, Latin-1-only strings, emoji, Python-compatible
   whitespace (including `\x1c`-`\x1f`, NBSP, em space)
 - Hypothesis property tests: 2,000 random strings per function over Arabic,
   punctuation, whitespace and arbitrary code points, with random option sets
+- `tests/test_skeleton.py`: skeleton parity in all option combinations, known
+  pairs (`النيات`/`النبات`, `تلتي`/`ثلثي`, `الصخرا`/`الصحرا` equal;
+  `العلم`/`الحلم` different), equality with the OCR prototype's dot groups,
+  idempotence, and Hypothesis parity
 - Rust unit tests (`cargo test`) and `cargo clippy --all-targets` clean
 - the benchmark asserts all implementations agree on the full 40 MB corpus
   before timing anything
@@ -148,6 +229,7 @@ Reproduce:
 uv run python bench/make_sample.py   # <= 40 MB from a local corpus, else synthetic text
 uv run python bench/bench.py         # writes bench/results.{json,md}
 uv run python bench/chart.py         # writes bench/chart.png (1280x720)
+uv run python bench/bench_skeleton.py  # writes bench/results_skeleton.md
 ```
 
 The corpus sample stays local (`bench/data/` is git-ignored).
@@ -188,6 +270,7 @@ clean = [text.translate(TABLE) for text in pages]
 
 # after: same output, parallel, GIL released
 import arabic_norm
+
 clean = arabic_norm.normalize_batch(pages)
 ```
 
