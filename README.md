@@ -26,6 +26,17 @@ comes from `bench/bench.py`, which asserts identical output before timing.
 
 ![benchmark chart](bench/chart.png)
 
+## Search example / Contoh pencarian kitab
+
+After installation, try matching a vocalized query to an unvocalized index:
+
+```python
+import arabic_norm as an
+assert an.normalize("إِمَامٌ") == an.normalize("امام")
+```
+
+Keep the original text for display and citations. Normalize a separate search key, not the source. For a real collection of titles to explore, see the [SantriOnline catalogue](https://app.santrionline.com/kitab). [Discuss a search integration with Yogik](https://masyogik.santrionline.com/).
+
 ## Install / build
 
 Requires Rust (stable) and [uv](https://docs.astral.sh/uv/).
